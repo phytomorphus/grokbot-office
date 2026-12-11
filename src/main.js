@@ -51,14 +51,14 @@ botLayer.wanders = !new URLSearchParams(location.search).has('still');
 
 let halfH = 15;
 function resize() {
-  const w = innerWidth, h = innerHeight, aspect = w / h;
+  const w = stage.clientWidth, h = stage.clientHeight, aspect = w / Math.max(1, h);
   halfH = Math.max(15, 19.5 / aspect);
   Object.assign(camera, { left: -halfH * aspect, right: halfH * aspect, top: halfH, bottom: -halfH });
   camera.updateProjectionMatrix();
   renderer.setSize(w, h);
   labels.setSize(w, h);
 }
-addEventListener('resize', resize);
+new ResizeObserver(resize).observe(stage);
 
 function applyQuality(c, tier) {
   renderer.setPixelRatio(Math.min(devicePixelRatio, c.dpr));
@@ -233,7 +233,8 @@ window.__office = {
     b.body.getWorldPosition(v);
     v.y += b.height * 0.45;
     v.project(camera);
-    return [((v.x + 1) / 2) * innerWidth, ((1 - v.y) / 2) * innerHeight];
+    const r = renderer.domElement.getBoundingClientRect();
+    return [r.left + ((v.x + 1) / 2) * r.width, r.top + ((1 - v.y) / 2) * r.height];
   },
 };
 

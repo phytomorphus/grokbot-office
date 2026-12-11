@@ -1,9 +1,10 @@
 // The panels around the office: lift buttons for floors, a "needs you" inbox,
 // one card on the right that follows what you are looking at.
 
-import { workedMs } from './store.js';
+import { workedMs, isDone, slug } from './store.js';
+import { isSleeping } from './roster.js';
 
-const STATE_LABEL = { working: 'Busy', waiting: 'Needs you', error: 'Stuck', resting: 'On a break' };
+const STATE_LABEL = { working: '作業中', waiting: '呼んでいます', error: 'エラー', resting: '待機中' };
 const STATES = ['working', 'waiting', 'error', 'resting'];
 const COLOR = { working: '#5fd38a', waiting: '#f5b544', error: '#ff5d5d', resting: '#8b8b94' };
 
@@ -12,8 +13,8 @@ const pad = (n) => String(n).padStart(2, '0');
 const hhmm = (ms) => { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const ago = (ms) => {
   const m = Math.floor(ms / 60000);
-  if (m < 1) return 'just now';
-  if (m < 60) return `${m} min`;
+  if (m < 1) return '1分未満';
+  if (m < 60) return `${m}分`;
   return `${Math.floor(m / 60)} h ${m % 60} min`;
 };
 const kfmt = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n)));
@@ -29,6 +30,7 @@ const ICON = {
 };
 
 const BODY = {
+  round: '<circle cx="16" cy="16" r="12"/>',
   blob: '<ellipse cx="16" cy="17" rx="12.5" ry="11.5"/>',
   pebble: '<ellipse cx="16" cy="18" rx="13.5" ry="9.5"/>',
   bean: '<rect x="9" y="3" width="14" height="26" rx="7" transform="rotate(-30 16 16)"/>',
@@ -64,7 +66,7 @@ const BODY = {
 export function avatar(shape, color, size = 28) {
   const ey = { tri: 16.5, wedge: 15.5, star: 13, pumpkin: 15, pebble: 15, heart: 11 }[shape] ?? 12.5;
   // the pets' eyes lean a little, like in the app
-  const eye = (x) => `<rect x="${x}" y="${ey}" width="3.2" height="6" rx="1.6" fill="#fff" transform="rotate(14 ${x + 1.6} ${ey + 3})"/>`;
+  const eye = (x) => `<rect x="${x}" y="${ey}" width="3.2" height="6" rx="1.6" fill="${/^#(?:fff|ffffff)$/i.test(color) ? '#55545b' : '#fff'}" transform="rotate(14 ${x + 1.6} ${ey + 3})"/>`;
   return `<svg class="av" width="${size}" height="${size}" viewBox="0 0 32 32" style="color:${esc(color)}" fill="currentColor" aria-hidden="true">${BODY[shape] || BODY.blob}${eye(11.2)}${eye(17.6)}</svg>`;
 }
 
@@ -84,16 +86,20 @@ function ring(list) {
 }
 
 export function createUI(root, { state, onFloor, onSelect, onZoom }) {
-  let focus = null, selected = null, queued = false, cardKey = '', swapTimer = 0, lastInbox = null;
+  let focus = null, selected = null, queued = false, cardKey = '', swapTimer = 0, lastInbox = null, lastCard = null, lastLift = null;
 
   root.innerHTML = `
-    <div id="brand" class="panel pill">${ICON.logo}<b>GrokBot Office</b><span class="live"><i></i><span id="live-text">Live</span><span class="sep">·</span><span id="clock"></span></span></div>
+    <div id="brand" class="panel pill">${ICON.logo}<b>GrokBot オフィス</b><span class="live"><i></i><span id="live-text" role="status">準備中</span><span class="sep">·</span><span id="clock"></span></span></div>
     <div id="pulse" class="panel pill"></div>
-    <nav id="lift" class="panel" aria-label="Floors"></nav>
+    <nav id="lift" class="panel" aria-label="フロア"></nav>
     <section id="card" class="panel"></section>
     <section id="inbox"></section>
-    <div id="zoom" class="panel pill"><button data-zoom="-1" aria-label="Zoom out">${ICON.minus}</button><button data-zoom="1" aria-label="Zoom in">${ICON.plus}</button></div>`;
+    <div id="zoom" class="panel pill"><button data-zoom="-1" aria-label="縮小">${ICON.minus}</button><button data-zoom="1" aria-label="拡大">${ICON.plus}</button></div>`;
   const $ = (id) => root.querySelector(id);
+  const lift = $('#lift');
+  new ResizeObserver(() => {
+    document.documentElement.style.setProperty('--lift-height', `${lift.offsetHeight}px`);
+  }).observe(lift);
 
   root.addEventListener('click', (e) => {
     const t = e.target.closest('[data-floor],[data-overview],[data-bot],[data-zoom],[data-close]');
@@ -112,30 +118,44 @@ export function createUI(root, { state, onFloor, onSelect, onZoom }) {
   function feed(lines) {
     return `<ol class="feed">${lines
       .map((a) => { const b = state.bots.get(a.id); return b ? `<li class="d-${a.state}"><time>${hhmm(a.at)}</time><span><b>${esc(b.name)}</b> ${esc(a.text)}</span></li>` : ''; })
-      .join('') || '<li class="empty"><span>Nothing yet</span></li>'}</ol>`;
+      .join('') || '<li class="empty"><span>記録なし</span></li>'}</ol>`;
   }
 
+  const shownState = (b, now) => isDone(b, now) ? 'done' : b.state;
+  const shownLabel = (b, now) => isSleeping(b.name) ? 'お休み中' : isDone(b, now) ? '完了' : STATE_LABEL[b.state];
+  const nextRun = (value) => {
+    if (!value) return '未取得';
+    const n = typeof value === 'number' && value < 1e12 ? value * 1000 : value;
+    const d = new Date(n);
+    return Number.isFinite(d.getTime()) ? new Intl.DateTimeFormat('ja-JP', { month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit' }).format(d) : String(value);
+  };
+  function routines(groups) {
+    if (!groups.some((g) => g.items.length)) return '';
+    return `<div class="sub-h">定期作業</div><ul class="routine-list">${groups.flatMap((g) => g.items.map((i) =>
+      `<li><b>${esc(i.name)}</b><small>${esc(g.bot)}・${esc(i.schedule || '予定未取得')}</small><small>次回：${esc(nextRun(i.next_run))}</small></li>`)).join('')}</ul>`;
+  }
   function botCard(b, now) {
     const hours = (workedMs(b, now) / 3600e3).toFixed(1);
     return `<div class="id-top" style="--c:${esc(b.color)}">
-        <button class="x" data-close aria-label="Close">${ICON.x}</button>
+        <button class="x" data-close aria-label="閉じる">${ICON.x}</button>
         <span class="id-av">${avatar(b.shape, b.color, 46)}</span>
         <div class="id-name">${esc(b.name)}</div>
-        <div class="id-sub">${esc(b.team)} · floor ${floorNo(b.team)}</div>
-        <div class="state d-${b.state}"><i></i>${STATE_LABEL[b.state]} · ${ago(now - b.since)}</div>
+        <div class="id-sub">${esc(b.team)}・${floorNo(b.team)}階</div>
+        <div class="state d-${shownState(b, now)}"><i></i>${shownLabel(b, now)} · ${ago(now - b.since)}</div>
       </div>
-      <div class="now"><span>${b.state === 'waiting' ? 'Asking you' : b.state === 'error' ? 'Stuck on' : b.state === 'resting' ? 'Last task' : 'Now'}</span><p>${esc(b.task || 'Nothing yet')}</p></div>
-      <div class="nums"><div><b>${b.steps}</b>updates</div><div><b>${b.tasks}</b>done</div><div><b>${hours}h</b>busy</div><div><b>${kfmt(b.usage)}</b>${esc(state.usageUnit)}</div></div>
-      <div class="sub-h">Timeline</div>
+      <div class="now"><span>${b.state === 'waiting' ? '確認待ち' : b.state === 'error' ? 'エラーの内容' : b.state === 'resting' ? '前回の作業' : '現在の作業'}</span><p>${esc(b.task || '記録なし')}</p></div>
+      <div class="nums"><div><b>${b.steps}</b>更新</div><div><b>${b.tasks}</b>完了</div><div><b>${hours}時間</b>稼働</div><div><b>${kfmt(b.usage)}</b>${esc(state.usageUnit === 'tokens' ? 'トークン' : state.usageUnit)}</div></div>
+      <div class="sub-h">タイムライン</div>
       ${feed(b.recent.map((r) => ({ ...r, id: b.id })))}
-      ${b.chat ? `<a class="btn" href="${esc(b.chat)}"${b.chat.startsWith('http') ? ' target="_blank" rel="noopener"' : ''}>${ICON.chat}${b.chat.startsWith('grokbot:') ? (b.state === 'waiting' ? 'Answer in Grok Bot' : 'Open in Grok Bot') : 'Open chat'}</a>` : `<button class="btn" disabled>${ICON.chat}No chat link yet</button>`}`;
+      ${routines(state.routines.filter((r) => slug(r.bot) === b.id))}
+      ${b.chat ? `<a class="btn" href="${esc(b.chat)}"${b.chat.startsWith('http') ? ' target="_blank" rel="noopener"' : ''}>${ICON.chat}${b.chat.startsWith('grokbot:') ? (b.state === 'waiting' ? 'Grok Botで回答' : 'Grok Botで開く') : 'チャットを開く'}</a>` : `<button class="btn" disabled>${ICON.chat}チャットリンクなし</button>`}`;
   }
 
   function floorCard(team) {
     const list = bots().filter((b) => b.team === team);
-    return `<div class="fl-top"><span class="fl-no">${floorNo(team)}</span><div><div class="fl-name">${esc(team)}</div><div class="fl-meta">${list.length} bots · ${count(list, 'working')} busy${count(list, 'waiting') ? ` · <em>${count(list, 'waiting')} need you</em>` : ''}${count(list, 'error') ? ` · <em class="e">${count(list, 'error')} stuck</em>` : ''}</div></div></div>
-      <div class="tiles">${list.map((b) => `<button class="tile d-${b.state}" data-bot="${esc(b.id)}">${avatar(b.shape, b.color, 34)}<span>${esc(b.name)}</span><i></i></button>`).join('')}</div>
-      <div class="sub-h">Latest on this floor</div>
+    return `<div class="fl-top"><span class="fl-no">${floorNo(team)}</span><div><div class="fl-name">${esc(team)}</div><div class="fl-meta">${list.length}体・作業中 ${count(list, 'working')}${count(list, 'waiting') ? ` · <em>呼出 ${count(list, 'waiting')}</em>` : ''}${count(list, 'error') ? ` · <em class="e">エラー ${count(list, 'error')}</em>` : ''}</div></div></div>
+      <div class="tiles">${list.map((b) => `<button class="tile d-${shownState(b, Date.now())}" data-bot="${esc(b.id)}" aria-label="${esc(b.name)}：${shownLabel(b, Date.now())}">${avatar(b.shape, b.color, 34)}<span>${esc(b.name)}</span><i></i></button>`).join('')}</div>
+      <div class="sub-h">このフロアの履歴</div>
       ${feed(state.activity.filter((a) => state.bots.get(a.id)?.team === team).slice(0, 4))}`;
   }
 
@@ -144,11 +164,12 @@ export function createUI(root, { state, onFloor, onSelect, onZoom }) {
     const max = list[0]?.usage || 1;
     const total = list.reduce((s, b) => s + b.usage, 0);
     const plan = state.plan;
-    return `<div class="fl-top"><div><div class="fl-name">Today</div><div class="fl-meta">${list.length} bots on ${state.teams.length} floor${state.teams.length === 1 ? '' : 's'}</div></div><div class="total"><b>${kfmt(total)}</b>${esc(state.usageUnit)}</div></div>
-      ${plan ? `<div class="plan"><div class="plan-row"><span>${esc(plan.label || 'Plan')} this week</span><b>${plan.percent.toFixed(0)}%</b></div><span class="u-bar"><i style="width:${Math.min(100, Math.max(2, plan.percent)).toFixed(1)}%;background:${plan.percent > 85 ? 'var(--error)' : plan.percent > 60 ? 'var(--waiting)' : 'var(--working)'}"></i></span>${plan.resetAt ? `<div class="plan-reset">resets in ${ago(plan.resetAt - now)}</div>` : ''}</div>` : ''}
-      <div class="sub-h">${state.usageUnit === 'tokens' ? 'Who uses the most' : 'Most active this week'}</div>
+    return `<div class="fl-top"><div><div class="fl-name">今日の全体状況</div><div class="fl-meta">${state.teams.length}フロア・${list.length}体</div></div><div class="total"><b>${kfmt(total)}</b>${esc(state.usageUnit === 'tokens' ? 'トークン' : state.usageUnit)}</div></div>
+      ${plan ? `<div class="plan"><div class="plan-row"><span>${esc(plan.label || 'プラン')}・今週</span><b>${plan.percent.toFixed(0)}%</b></div><span class="u-bar"><i style="width:${Math.min(100, Math.max(2, plan.percent)).toFixed(1)}%;background:${plan.percent > 85 ? 'var(--error)' : plan.percent > 60 ? 'var(--waiting)' : 'var(--working)'}"></i></span>${plan.resetAt ? `<div class="plan-reset">リセットまで ${ago(plan.resetAt - now)}</div>` : ''}</div>` : ''}
+      <div class="sub-h">${state.usageUnit === 'tokens' ? 'トークン使用量' : '稼働量の上位'}</div>
       <ul class="usage">${list.slice(0, 6).map((b) => `<li><button class="row" data-bot="${esc(b.id)}">${avatar(b.shape, b.color, 20)}<span class="u-name">${esc(b.name)}</span><span class="u-bar"><i style="width:${Math.max(3, (b.usage / max) * 100).toFixed(1)}%;background:${esc(b.color)}"></i></span><span class="u-val">${kfmt(b.usage)}</span></button></li>`).join('')}</ul>
-      <div class="sub-h">Latest</div>
+      <div class="sub-h">最近の動き</div>
+      ${routines(state.routines)}
       ${feed(state.activity.slice(0, 4))}`;
   }
 
@@ -157,38 +178,59 @@ export function createUI(root, { state, onFloor, onSelect, onZoom }) {
     const now = Date.now();
     const list = bots();
     $('#clock').textContent = hhmm(now);
-    $('#live-text').textContent = state.source === 'demo' ? 'Demo' : state.conn === 'live' ? 'Live' : 'Reconnecting';
+    $('#live-text').textContent = state.source === 'demo' ? 'デモ' : state.conn === 'live' ? 'ライブ' : state.conn === 'connecting' ? '接続中' : '再接続中';
     $('#brand').classList.toggle('off', state.source !== 'demo' && state.conn !== 'live');
 
     const n = Object.fromEntries(STATES.map((s) => [s, count(list, s)]));
     $('#pulse').innerHTML = `<span class="bar">${STATES.map((s) => (n[s] ? `<i class="d-${s}" style="flex:${n[s]}"></i>` : '')).join('')}</span>
-      <span class="pl d-working"><b>${n.working}</b> busy</span><span class="pl d-waiting${n.waiting ? ' on' : ''}"><b>${n.waiting}</b> need you</span><span class="pl d-error${n.error ? ' on' : ''}"><b>${n.error}</b> stuck</span><span class="pl d-resting"><b>${n.resting}</b> on a break</span>`;
+      <span class="pl d-working"><b>${n.working}</b> 作業</span><span class="pl d-waiting${n.waiting ? ' on' : ''}"><b>${n.waiting}</b> 呼出</span><span class="pl d-error${n.error ? ' on' : ''}"><b>${n.error}</b> エラー</span><span class="pl d-resting"><b>${n.resting}</b> 待機</span>`;
 
-    $('#lift').innerHTML = `<button class="lb all${focus ? '' : ' on'}" data-overview title="Whole building"><span class="lb-btn">${ICON.building}</span><span class="lb-name">All</span></button>${state.teams
+    const liftHtml = `<button class="lb all${focus ? '' : ' on'}" data-overview aria-pressed="${!focus}" title="建物全体"><span class="lb-btn">${ICON.building}</span><span class="lb-name">全体</span></button>${state.teams
       .map((team) => {
         const fb = list.filter((b) => b.team === team);
         const hot = count(fb, 'waiting') + count(fb, 'error');
-        return `<button class="lb${focus === team ? ' on' : ''}" data-floor="${esc(team)}"><span class="lb-btn" style="--ring:${ring(fb)}"><span>${floorNo(team)}</span></span><span class="lb-name">${esc(team)}${hot ? `<em>${hot}</em>` : ''}</span></button>`;
+        return `<button class="lb${focus === team ? ' on' : ''}" data-floor="${esc(team)}" aria-pressed="${focus === team}"><span class="lb-btn" style="--ring:${ring(fb)}"><span>${floorNo(team)}</span></span><span class="lb-name">${esc(team)}${hot ? `<em>${hot}</em>` : ''}</span></button>`;
       })
       .join('')}`;
+    if (liftHtml !== lastLift) {
+      const lift = $('#lift'), left = lift.scrollLeft, focused = lift.contains(document.activeElement) ? document.activeElement : null;
+      lift.innerHTML = lastLift = liftHtml;
+      lift.scrollLeft = left;
+      if (focused) [...lift.querySelectorAll('button')].find((x) => x.dataset.floor === focused.dataset.floor)?.focus({ preventScroll: true });
+    }
 
     const asks = list.filter((b) => b.state === 'waiting' || b.state === 'error').sort((a, b) => a.since - b.since);
     // only touch the inbox when it changes, so its cards don't replay their slide-in
     const inbox = asks.length
-      ? `<div class="ib-h"><span>Needs you</span><b>${asks.length}</b></div>${asks
+      ? `<div class="ib-h"><span>確認待ち</span><b>${asks.length}</b></div>${asks
           .slice(0, 3)
           .map((b) => `<button class="ask panel d-${b.state}" data-bot="${esc(b.id)}">${avatar(b.shape, b.color, 30)}<span class="ask-main"><span class="ask-who"><b>${esc(b.name)}</b><time>${ago(now - b.since)}</time></span><span class="ask-q">${esc(b.task || STATE_LABEL[b.state])}</span></span>${ICON.arrow}</button>`)
-          .join('')}${asks.length > 3 ? `<div class="ib-more">and ${asks.length - 3} more</div>` : ''}`
+          .join('')}${asks.length > 3 ? `<div class="ib-more">ほか ${asks.length - 3}件</div>` : ''}`
       : '';
     if (inbox !== lastInbox) $('#inbox').innerHTML = lastInbox = inbox;
 
     const sel = selected && state.bots.get(selected);
     const card = $('#card');
     const key = sel ? `bot:${sel.id}` : focus ? `floor:${focus}` : 'today';
-    card.innerHTML = sel ? botCard(sel, now) : focus ? floorCard(focus) : todayCard(now);
+    const mobileInbox = !sel && asks.length ? `<section class="mobile-inbox" aria-label="確認待ち">
+      <div class="ib-h">確認待ち <b>${asks.length}</b></div>
+      ${asks.map((b) => `<button class="mobile-ask d-${b.state}" data-bot="${esc(b.id)}">
+        ${avatar(b.shape, b.color, 26)}<span><strong>${esc(b.name)}</strong><span class="mobile-ask-step">${esc(b.task || STATE_LABEL[b.state])}</span></span>${ICON.arrow}</button>`).join('')}
+      </section>` : '';
+    const cardHtml = sel ? botCard(sel, now) : mobileInbox + (focus ? floorCard(focus) : todayCard(now));
+    if (cardHtml !== lastCard) {
+      const focused = card.contains(document.activeElement) ? document.activeElement : null;
+      const dataBot = focused?.dataset?.bot;
+      const wasClose = focused?.hasAttribute('data-close');
+      card.innerHTML = lastCard = cardHtml;
+      if (dataBot) [...card.querySelectorAll('[data-bot]')].find((x) => x.dataset.bot === dataBot &&
+        x.classList.contains('mobile-ask') === focused.classList.contains('mobile-ask'))?.focus({ preventScroll: true });
+      if (wasClose) card.querySelector('[data-close]')?.focus({ preventScroll: true });
+    }
     if (key !== cardKey) {
       // restart the slide-in when the card shows something else
       cardKey = key;
+      card.scrollTop = 0;
       card.classList.remove('swap');
       void card.offsetWidth;
       card.classList.add('swap');

@@ -5,7 +5,7 @@
 import * as THREE from 'three';
 import { toCreasedNormals, mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
-export const PET_SHAPES = ['blob', 'pebble', 'bean', 'egg', 'squircle', 'tablet', 'capsule', 'cylinder', 'hex', 'gem', 'crystal', 'wedge', 'shield', 'dome', 'arch', 'cloud', 'teardrop', 'leaf', 'square', 'sparkle', 'clover', 'flower', 'heart', 'house', 'star', 'pumpkin'];
+export const PET_SHAPES = ['round', 'blob', 'pebble', 'bean', 'egg', 'squircle', 'tablet', 'capsule', 'cylinder', 'hex', 'gem', 'crystal', 'wedge', 'shield', 'dome', 'arch', 'cloud', 'teardrop', 'leaf', 'square', 'sparkle', 'clover', 'flower', 'heart', 'house', 'star', 'pumpkin'];
 
 const V2 = (x, y) => new THREE.Vector2(x, y);
 
@@ -50,6 +50,7 @@ const OUTLINES = {
 const lathe = (f, n = 32) => new THREE.LatheGeometry(Array.from({ length: n + 1 }, (_, i) => { const t = i / n; return V2(Math.max(0.0001, f(t)), t); }), 56);
 
 const SOLIDS = {
+  round: () => new THREE.SphereGeometry(1, 40, 28),
   blob: () => new THREE.SphereGeometry(1, 48, 32).scale(1, 0.92, 0.88),
   pebble: () => new THREE.SphereGeometry(1, 48, 32).scale(1.08, 0.72, 0.85),
   bean: () => new THREE.CapsuleGeometry(0.55, 0.75, 12, 36).rotateZ(-0.55),

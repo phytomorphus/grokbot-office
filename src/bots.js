@@ -1,3 +1,5 @@
+import { isSleeping } from './roster.js';
+import { isDone } from './store.js';
 // The bots: soft glossy blobs with two pill eyes, built from code (no model files).
 
 import * as THREE from 'three';
@@ -95,6 +97,30 @@ const bodyMat = (color, gloss) => (gloss
   ? new THREE.MeshPhysicalMaterial({ color: new THREE.Color(color), roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.18 })
   : new THREE.MeshStandardMaterial({ color: new THREE.Color(color), roughness: 0.35 }));
 
+// Neutral pawns can disappear against the floor when dynamic shadows are off.
+const contactRim = new THREE.RingGeometry(0.77, 0.94, 40);
+const contactInset = new THREE.RingGeometry(0.66, 0.72, 40);
+const whiteRim = new THREE.MeshBasicMaterial({ color: 0x364f59, toneMapped: false });
+const grayRim = new THREE.MeshBasicMaterial({ color: 0x454149, toneMapped: false });
+const neutralOutline = new THREE.MeshBasicMaterial({ color: 0x536069, side: THREE.BackSide, toneMapped: false });
+function neutralLook(color) {
+  const c = new THREE.Color(color);
+  if (Math.max(c.r,c.g,c.b) - Math.min(c.r,c.g,c.b) > 0.08 || c.r < 0.23) return null;
+  return c.r > 0.78 ? 'white' : 'gray';
+}
+
+function neutralMarker(neutral) {
+  const white = neutral === 'white';
+  const marker = new THREE.Group();
+  for (const geo of white ? [contactRim] : [contactRim, contactInset]) {
+    const mesh = new THREE.Mesh(geo, white ? whiteRim : grayRim);
+    mesh.rotation.x = -Math.PI / 2;
+    marker.add(mesh);
+  }
+  marker.position.y = 0.014;
+  return marker;
+}
+
 export class Bot {
   constructor(rec, gloss) {
     this.id = rec.id;
@@ -108,6 +134,8 @@ export class Bot {
     const inner = new THREE.Group();
     inner.scale.setScalar(SCALE);
     this.root.add(this.pivot);
+    const neutral = neutralLook(rec.color);
+    if (neutral) this.root.add(neutralMarker(neutral));
     this.pivot.add(inner);
 
     this.gloss = gloss;
@@ -116,6 +144,15 @@ export class Bot {
     this.body.castShadow = true;
     this.body.userData.botId = rec.id;
     inner.add(this.body);
+    if (neutral) {
+      // Slightly enlarge about the body's own center, not the floor.
+      if (!info.geo.boundingBox) info.geo.computeBoundingBox();
+      const outline = new THREE.Mesh(info.geo, neutralOutline);
+      const grow = neutral === 'white' ? 1.055 : 1.035;
+      outline.scale.setScalar(grow);
+      outline.position.copy(info.geo.boundingBox.getCenter(new THREE.Vector3())).multiplyScalar(1 - grow);
+      inner.add(outline);
+    }
     for (const m of petExtras(rec.shape, info.height)) inner.add(m);
     this.eyes = info.eyes.map((e) => {
       const m = new THREE.Mesh(eyeGeo, eyeMat);
@@ -134,9 +171,11 @@ export class Bot {
 
     const el = document.createElement('div');
     el.className = 'bub';
-    el.innerHTML = '<span class="bub-ic"></span><span class="bub-name"></span>';
+    el.innerHTML = '<span class="bub-ic"></span><span class="bub-name"></span><span class="bub-step"></span>';
     el.querySelector('.bub-name').textContent = rec.name;
     this.el = el;
+    this.nameEl = el.querySelector('.bub-name');
+    this.stepEl = el.querySelector('.bub-step');
     this.label = new CSS2DObject(el);
     this.label.position.set(0, this.height + 0.55, 0);
     this.root.add(this.label);
@@ -158,7 +197,6 @@ export class Bot {
     this.shownState = '';
     this.wander = 4 + Math.random() * 8;
     this.celebrate = 0;
-    this.doneShow = 0;
     this.seenDone = 0;
   }
 
@@ -183,7 +221,7 @@ const shown = (f) => !!f && f.group.visible && f.inner.visible;
 
 const ICONS = {
   working: '<i></i><i></i><i></i>',
-  waiting: '<b>?</b>',
+  waiting: '<b class="wave" aria-hidden="true">✋</b>',
   error: '<b>!</b>',
   done: '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.3 5 8.6l4.5-5"/></svg>',
   resting: '<span class="zz">z</span><span class="zz">z</span><span class="zz">Z</span>',
@@ -259,7 +297,7 @@ export class BotLayer {
         bot.seat = floor.seats[i % floor.seats.length];
         if (rec.doneAt && rec.doneAt !== bot.seenDone) {
           bot.seenDone = rec.doneAt;
-          if (!instant && bot.placed === true) { bot.celebrate = 1.1; bot.doneShow = 2.2; }
+          if (!instant && bot.placed === true && isDone(rec)) { bot.celebrate = 1.1; }
         }
         this.retarget(bot, instant);
       });
@@ -321,8 +359,7 @@ export class BotLayer {
       // finished a task: a little spin-jump on the spot before heading off
       const party = bot.celebrate > 0;
       if (party) bot.celebrate -= dt;
-      bot.doneShow -= dt;
-      if (this.wanders && s === 'resting' && !bot.path.length && !party && (bot.wander -= dt) < 0) {
+      if (this.wanders && !isSleeping(bot.rec.name) && s === 'resting' && !bot.path.length && !party && (bot.wander -= dt) < 0) {
         bot.wander = 7 + Math.random() * 9;
         const i = bot.floor.moveRest(bot.id);
         if (i >= 0 && i !== bot.spot) {
@@ -384,18 +421,24 @@ export class BotLayer {
         bot.snot.scale.setScalar(cycle > 3.92 ? 0.01 : (0.3 + 0.75 * breath) * big);
       }
 
-      const look = bot.doneShow > 0 ? 'done' : s;
+      const look = isDone(bot.rec) ? 'done' : s;
       if (bot.shownState !== look) {
         bot.el.className = `bub is-${look}`;
         bot.el.firstChild.innerHTML = ICONS[look];
         bot.shownState = look;
       }
+      const bubbleStep = look === 'done' ? (bot.rec.task ? `完了：${bot.rec.task}` : '完了') :
+        look === 'waiting' ? (bot.rec.task || '呼んでいます') : bot.rec.task;
+      const step = bot.stepEl;
+      if (step.textContent !== bubbleStep) step.textContent = bubbleStep;
+      const name = bot.nameEl;
+      if (name.textContent !== bot.rec.name) name.textContent = bot.rec.name;
       const named = bot.id === this.selected || bot.id === this.hovered;
       bot.el.classList.toggle('named', named);
       bot.el.classList.toggle('is-selected', bot.id === this.selected);
       // Bubbles on the floor in focus; from outside, only bots that need you (top floor).
       const near = this.focus ? bot.floor.team === this.focus : bot.floor.number === this.building.count;
-      const say = this.focus ? true : look === 'waiting' || look === 'error';
+      const say = this.focus ? true : look === 'waiting' || look === 'error' || look === 'done';
       bot.label.visible = shown(bot.floor) && (bot.id === this.selected || (near && (named || say)));
     }
 
