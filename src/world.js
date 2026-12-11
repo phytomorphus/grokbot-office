@@ -95,10 +95,10 @@ function teamScreen(team, number) {
   x.fillStyle = '#17171a';
   x.fillRect(0, 0, 768, 384);
   x.fillStyle = '#7a7a82';
-  x.font = '700 34px "Plus Jakarta Sans", system-ui, sans-serif';
-  x.fillText(`FLOOR ${number}`, 52, 86);
+  x.font = '700 34px system-ui, "Noto Sans CJK JP", sans-serif';
+  x.fillText(`${number}階`, 52, 86);
   x.fillStyle = '#ffffff';
-  x.font = '800 96px "Plus Jakarta Sans", system-ui, sans-serif';
+  x.font = '800 96px system-ui, "Noto Sans CJK JP", sans-serif';
   x.fillText(team, 52, 196, 664);
   const r = rng(number * 13 + team.length);
   for (let i = 0; i < 14; i++) {

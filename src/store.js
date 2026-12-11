@@ -1,6 +1,7 @@
 // Bot roster + live status. Everything the office shows comes from here.
 
 import { PET_SHAPES } from './pets.js';
+import { OPS, DEFAULT_ROSTER, canonical, botKey, isSleeping } from './roster.js';
 
 const listeners = new Set();
 
@@ -24,13 +25,14 @@ const ALIASES = {
   start: 'working', started: 'working', busy: 'working', running: 'working', step: 'working',
   done: 'resting', finished: 'resting', complete: 'resting', completed: 'resting', idle: 'resting', rest: 'resting',
   stuck: 'error', failed: 'error', fail: 'error',
-  need: 'waiting', needs: 'waiting', blocked: 'waiting', ask: 'waiting', question: 'waiting',
+  waiting_user: 'waiting', need: 'waiting', needs: 'waiting', blocked: 'waiting', ask: 'waiting', question: 'waiting',
 };
 
 export const subscribe = (fn) => (listeners.add(fn), () => listeners.delete(fn));
 const notify = (kind, bot) => listeners.forEach((fn) => fn(kind, bot));
 
-export const slug = (s) => String(s).toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+export const slug = botKey;
+export const isDone = (bot, now = Date.now()) => bot.doneAt != null && now >= bot.doneAt && now - bot.doneAt < 2200;
 
 function hash(s) {
   let h = 2166136261;
@@ -39,12 +41,13 @@ function hash(s) {
 }
 
 function makeBot(b, at) {
-  const id = b.id ? slug(b.id) : slug(b.name);
+  const name = canonical(b.name || b.id);
+  const id = DEFAULT_ROSTER.some((entry) => entry.name === name) ? slug(name) : slug(b.id || name);
   const h = hash(id);
   return {
     id,
-    name: String(b.name || id).slice(0, 40),
-    team: String(b.team || 'Lobby').slice(0, 30),
+    name: name.slice(0, 40),
+    team: String(b.team || OPS).slice(0, 30),
     shape: SHAPES.includes(b.shape) ? b.shape : PET_SHAPES[h % PET_SHAPES.length],
     color: /^#[0-9a-f]{3,8}$/i.test(b.color || '') ? b.color : PALETTE[(h >>> 3) % PALETTE.length],
     chat: /^(https?:\/\/|grokbot:\/\/agent\/)/.test(b.chat || '') ? b.chat : '',
@@ -57,8 +60,11 @@ export function applyRoster(list, at = Date.now()) {
   const seen = new Set();
   const teams = [];
   for (const raw of list || []) {
-    if (!raw || (!raw.name && !raw.id)) continue;
-    const fresh = makeBot(raw, at);
+    if (!raw || (typeof raw.name !== 'string' && typeof raw.id !== 'string')) continue;
+    const name = canonical(raw.name || raw.id);
+    const defaults = DEFAULT_ROSTER.find((entry) => entry.name === name);
+    const fresh = makeBot({ ...defaults, ...raw, name, ...(isSleeping(name) ? defaults : {}) }, at);
+    if (!fresh.id) continue;
     const prev = state.bots.get(fresh.id);
     const bot = prev
       ? Object.assign(prev, { name: fresh.name, team: fresh.team, shape: fresh.shape, color: fresh.color, chat: fresh.chat || prev.chat })
@@ -76,15 +82,15 @@ export function applyRoster(list, at = Date.now()) {
 function normState(raw) {
   const s = String(raw || '').toLowerCase().trim();
   if (STATES.has(s)) return s;
-  return ALIASES[s] || ALIASES[s.split(/\W/)[0]] || null;
+  return Object.hasOwn(ALIASES, s) ? ALIASES[s] : null;
 }
 
 function describe(s, task, done) {
-  if (done) return task ? `Finished: ${task}` : 'Finished a task';
-  if (s === 'working') return task || 'Working';
-  if (s === 'waiting') return `Needs you${task ? `: ${task}` : ''}`;
-  if (s === 'error') return `Stuck${task ? `: ${task}` : ''}`;
-  return task ? `Last: ${task}` : 'Resting';
+  if (done) return task ? `完了：${task}` : '作業完了';
+  if (s === 'working') return task || '作業中';
+  if (s === 'waiting') return `呼んでいます${task ? `：${task}` : ''}`;
+  if (s === 'error') return `エラー${task ? `：${task}` : ''}`;
+  return task ? `前回：${task}` : '待機中';
 }
 
 function findBot(key) {
@@ -93,7 +99,9 @@ function findBot(key) {
 
 export function applyStatus(msg, at = Date.now()) {
   const key = msg.bot ?? msg.id ?? msg.name;
-  if (!key) return;
+  if (typeof key !== 'string' || !slug(key) || isSleeping(key)) return;
+  const raw = String(msg.state ?? msg.status ?? '').toLowerCase().trim();
+  if (!normState(raw)) return;
   let bot = findBot(key);
   if (!bot) {
     // An unknown bot walks in on its own; new teams go on top.
@@ -102,14 +110,17 @@ export function applyStatus(msg, at = Date.now()) {
     if (!state.teams.includes(bot.team)) state.teams.unshift(bot.team);
     notify('roster');
   }
-  const raw = String(msg.state ?? msg.status ?? '').toLowerCase().trim();
-  const next = normState(raw) || bot.state;
-  const done = /^(done|finished|complete)/.test(raw);
+  const next = normState(raw);
+  const done = ['done','finished','complete','completed'].includes(raw);
+  if (bot.lastAt != null && at < bot.lastAt) return;
+  bot.lastAt = at;
+  if (!done) delete bot.doneAt;
   if (bot.state === 'working') bot.workedMs += Math.max(0, at - bot.wsince);
   bot.wsince = at;
   if (next !== bot.state) bot.since = at;
   bot.state = next;
-  if (msg.task) bot.task = String(msg.task).slice(0, 140);
+  const step = msg.step ?? msg.task;
+  if (typeof step === 'string') bot.task = step.slice(0, 140);
   if (next === 'working') bot.steps++;
   if (done) {
     bot.tasks++;
@@ -139,12 +150,25 @@ export function applyUsage(msg) {
 // One message from the feed: {t:'roster'|'usage'|'routines', ...} or a status line.
 export function ingest(msg, at = Date.now()) {
   if (!msg || typeof msg !== 'object') return;
+  if (Array.isArray(msg)) return;
   const t = msg.t || msg.type;
-  if (t === 'roster') applyRoster(msg.bots, at);
+  const roster = Array.isArray(msg.roster) ? msg.roster : msg.roster?.bots ?? (t === 'roster' ? msg.bots : null);
+  if (Array.isArray(roster) && roster.length) applyRoster(roster, at);
   else if (t === 'usage') applyUsage(msg);
   else if (t === 'plan') { state.plan = { percent: +msg.percent || 0, resetAt: +msg.resetAt || 0, label: String(msg.label || '').slice(0, 30) }; notify('plan'); }
-  else if (t === 'routines') { state.routines = (msg.list || []).slice(0, 20); notify('routines'); }
-  else applyStatus(msg, at);
+  else if (msg.routines || t === 'routines') {
+    const groups = msg.routines ? [msg.routines] : Array.isArray(msg.list) ? msg.list : [];
+    for (const g of groups.slice(0, 20)) {
+      if (typeof g?.bot !== 'string' || !slug(g.bot) || !Array.isArray(g.items)) continue;
+      const bot = canonical(g.bot);
+      const items = g.items.filter((i) => typeof i?.name === 'string').slice(0, 20).map((i) => ({
+        name: i.name.slice(0, 100), schedule: String(i.schedule ?? '').slice(0, 100),
+        next_run: typeof i.next_run === 'number' ? i.next_run : String(i.next_run ?? '').slice(0, 100),
+      }));
+      state.routines = [...state.routines.filter((r) => slug(r.bot) !== slug(bot)), { bot, items }].slice(-20);
+    }
+    notify('routines');
+  } else if (!roster) applyStatus(msg, at);
 }
 
 export const workedMs = (b, now = Date.now()) => b.workedMs + (b.state === 'working' ? now - b.wsince : 0);
